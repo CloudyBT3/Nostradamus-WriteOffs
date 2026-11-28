@@ -1,3 +1,5 @@
+import os
+import sys
 import unicodedata
 import hashlib
 import hmac
@@ -377,14 +379,14 @@ def odds_rows(events, fetched):
                         continue
                     point = item.get("point")
                     # Spreads have opposite signed points; pair the exact absolute line.
-                    group_line = abs(point) if market["key"] == "spreads" and point is not None else point
+                    group_line = abs(point) if market["key"] in ("spreads", "alternate_spreads") and point is not None else point
                     group = (item.get("description", ""), group_line)
                     groups.setdefault(group, []).append(item)
                 for group, outcomes in groups.items():
                     valid_pair = len(outcomes) == 2 or (market["key"] == "h2h" and len(outcomes) == 3)
                     names = [o["name"] for o in outcomes]
                     valid_pair = valid_pair and len(set(names)) == len(names)
-                    if market["key"] == "spreads" and valid_pair:
+                    if market["key"] in ("spreads", "alternate_spreads") and valid_pair:
                         valid_pair = abs(sum(float(o.get("point", 0)) for o in outcomes)) < 1e-8
                     denom = sum(1 / o["price"] for o in outcomes) if valid_pair else None
                     updated = market.get("last_update", book.get("last_update", ""))
@@ -400,6 +402,7 @@ def odds_rows(events, fetched):
                             american_odds=round((d - 1) * 100 if d >= 2 else -100 / (d - 1)),
                             implied_pct=100 / d,
                             normalized_market_pct=100 / d / denom if denom else np.nan,
+                            outcome_count=len(outcomes) if valid_pair else 0,
                             quote_time=updated, quote_age_minutes=age, fetched_at=fetched))
     return pd.DataFrame(rows)
 
@@ -1808,6 +1811,14 @@ def show_table_tennis():
 def main():
     st.set_page_config(page_title="Trout Sports Lab", page_icon="🏟️", layout="wide")
     st.markdown("""<style>
+    [data-testid="stAppViewContainer"] {
+      background:radial-gradient(ellipse at 90% 5%,#0f766e19,transparent 42%),
+        linear-gradient(155deg,#0e749015,#94a3b819);
+    }
+    [data-testid="stSidebar"] {background:linear-gradient(170deg,#0e749018,#0f766e18)}
+    [data-testid="stVerticalBlockBorderWrapper"] {
+      background:#0f766e09;border-color:#0f766e44;
+    }
     .block-container {max-width:1200px;padding-top:3rem}
     .trout-hero {
       position:relative;overflow:hidden;isolation:isolate;
@@ -1850,20 +1861,23 @@ def main():
     </style>""", unsafe_allow_html=True)
     st.markdown("""
     <div class="trout-hero">
-      <div class="trout-kicker trout-badge">STADIUM AFTER DARK</div>
       <h1>Trout Sports Lab</h1>
-      <p>Find tight matchups, see who the books favor, and compare prices.</p>
+      <p>Paper picks, market prices, and results across sports.</p>
     </div>
     """, unsafe_allow_html=True)
     pages = ["All-sports leaderboard", "Sport sections", "Kalshi tennis", "Table tennis", "Paper journal", "BTC contract tracking", "Kalshi all crypto", "BTC trading"]
     labels = dict(zip(pages, ["🏠 Scoreboard", "🏟️ Best by sport", "🎾 Kalshi tennis", "🏓 Table tennis", "📒 Practice picks", "₿ BTC tracking", "🪙 Crypto markets", "📈 BTC research"]))
-    pages[:0] = ["Today’s calls", "NBA Prop Test Bench", "Replay & Results"]
+    pages[:0] = ["Paper picks", "Today’s calls", "NBA Prop Test Bench", "Replay & Results"]
+    labels["Paper picks"] = "Paper picks"
     labels["NBA Prop Test Bench"] = "NBA Prop Test Bench"
     labels.update({"Today’s calls": "🏠 Today’s calls", "Replay & Results": "📊 Replay & Results"})
     pages.append("Published Picks")
     labels["Published Picks"] = "📋 Published Picks"
     section = st.sidebar.radio("Where would you like to go?", pages, format_func=lambda p: labels[p], key="research_area")
     st.sidebar.caption("Prices and market estimates, not guaranteed predictions. Export journals before closing: sessions can reset.")
+    if section == "Paper picks":
+        show_pattern_board()
+        return
     if section == "Today’s calls":
         show_automatic_picks()
         return
@@ -2196,7 +2210,7 @@ def _kc_render():
 
 def odds_key():
     try:
-        return st.secrets.get("ODDS_API_KEY", "")
+        return os.getenv("ODDS_API_KEY") or st.secrets.get("ODDS_API_KEY", "")
     except Exception:
         return ""
 
@@ -3393,5 +3407,337 @@ def sports_workspace(combined):
     render_parlays(rows)
 
 
+PATTERN_MARKETS = {"h2h": "Moneyline", "spreads": "Spread", "totals": "Total"}
+PATTERN_DB = "trout_paper_patterns.sqlite3"
+
+
+def pattern_candidates(rows, now):
+    quotes = eligible_quotes(rows, now)
+    if quotes.empty:
+        return []
+    primary = quotes[quotes.market.isin(["spreads", "totals"])].dropna(
+        subset=["line", "normalized_market_pct"])
+    references = primary.groupby(["event_id", "market", "selection"]).line.median()
+    quotes = quotes.dropna(subset=["normalized_market_pct"]).copy()
+    quotes["market"] = quotes.market.replace(
+        {"alternate_spreads": "spreads", "alternate_totals": "totals"})
+    # Standard and alternate feeds can publish the same price for a book.
+    quotes = quotes.sort_values("quote_time", ascending=False).drop_duplicates(
+        ["event_id", "market", "selection", "line", "book"])
+    candidates = []
+    for (event_id, market, selection, line), offers in quotes.groupby(
+        ["event_id", "market", "selection", "line"], dropna=False
+    ):
+        if market not in PATTERN_MARKETS or len(offers) < 3:
+            continue
+        # Require agreement about two-way versus draw-priced settlement.
+        if market == "h2h" and (offers.outcome_count.nunique() != 1 or offers.outcome_count.iloc[0] != 2):
+            continue
+        prices = offers.sort_values(["decimal_odds", "book"], ascending=[False, True])
+        pick = prices.iloc[0]
+        chance = float(prices.iloc[1:].normalized_market_pct.median())
+        if chance < 60:
+            continue
+        reference = references.get((event_id, market, selection))
+        cushion = 0.0
+        if market != "h2h":
+            if reference is None or not math.isfinite(line):
+                continue
+            cushion = float(line - reference) * (-1 if market == "totals" and selection == "Over" else 1)
+            if cushion < -1e-8:
+                continue
+        standard_price = None
+        if cushion > 1e-8:
+            same_book = primary[(primary.event_id == event_id) & (primary.market == market)
+                                & (primary.selection == selection) & (primary.book == pick.book)]
+            if not same_book.empty:
+                standard_price = int(same_book.sort_values("quote_time").iloc[-1].american_odds)
+        candidates.append({
+            "standard_price": standard_price, "event_id": event_id, "sport": pick.sport, "game": pick.game, "start": pick.start,
+            "market": market, "selection": selection, "line": None if pd.isna(line) else float(line),
+            "reference": None if reference is None else float(reference), "cushion": cushion,
+            "book": pick.book, "decimal_odds": float(pick.decimal_odds),
+            "american_odds": int(pick.american_odds), "quote_time": pick.quote_time,
+            "observed": now.isoformat(), "chance": chance, "peers": len(prices) - 1,
+            "break_even": float(pick.implied_pct), "result": "PENDING",
+        })
+    ranked = sorted(candidates, key=pattern_rank)
+    unique = {}
+    for pick in ranked:
+        unique.setdefault((pick["event_id"], pick["market"]), pick)
+    return list(unique.values())
+
+
+def pattern_rank(pick):
+    return (pick["cushion"] <= 1e-8, -pick["chance"],
+            pick["break_even"] - pick["chance"], -pick["cushion"],
+            pick["start"], pick["event_id"], pick["market"], pick["selection"])
+
+
+def pattern_label(pick):
+    if pick["market"] == "totals":
+        direction = pick["selection"]
+    else:
+        direction = "Underdog" if (pick["reference"] or 0) > 0 else "Favorite or even"
+    band = "80%+" if pick["chance"] >= 80 else "70–79%" if pick["chance"] >= 70 else "60–69%"
+    line_type = "Added room" if pick["cushion"] > 1e-8 else "Standard line"
+    return pick["sport"], PATTERN_MARKETS[pick["market"]], direction, line_type, band
+
+
+def pattern_summary(records):
+    grouped = {}
+    for pick in records:
+        result = pick["result"]
+        if result not in ("WIN", "LOSS", "PUSH"):
+            continue
+        group = grouped.setdefault(pattern_label(pick), [0, 0, 0, 0.0])
+        group[("WIN", "LOSS", "PUSH").index(result)] += 1
+        group[3] += sports_profit(1, pick["decimal_odds"], result)
+    summary = []
+    for (sport, market, direction, line_type, band), (wins, losses, pushes, profit) in grouped.items():
+        count = wins + losses
+        interval = wilson(wins, count)
+        summary.append({
+            "League": sport, "Market": market, "Side": direction, "Line": line_type,
+            "Pregame estimate": band, "W–L–P": f"{wins}–{losses}–{pushes}",
+            "Hit rate": f"{wins / count:.0%}" if count else "—",
+            "95% range": f"{interval[0]:.0%}–{interval[1]:.0%}" if interval else "—",
+            "Paper ROI": f"{profit / (count + pushes):+.1%}",
+            "Sample": "Early sample" if count < 30 else "30+ decisions",
+        })
+    return sorted(summary, key=lambda row: (row["League"], row["Market"], row["Side"], row["Line"]))
+
+
+def open_pattern_db(path):
+    db = sqlite3.connect(path, timeout=15)
+    with db:
+        db.execute("""CREATE TABLE IF NOT EXISTS pattern_picks (
+            sport TEXT, event_id TEXT, market TEXT, payload TEXT NOT NULL,
+            PRIMARY KEY (sport, event_id, market))""")
+        db.execute("""CREATE TABLE IF NOT EXISTS pattern_scans (
+            slot TEXT PRIMARY KEY, status TEXT NOT NULL, payload TEXT)""")
+    return db
+
+
+def scan_patterns(key, db, now, alt_limit=12):
+    today = now.tz_convert("America/New_York").date()
+    tomorrow = today + pd.Timedelta(days=1)
+    catalog = [r for r in active_sports(key) if not r.get("has_outrights")]
+    frames, failures, event_queue = [], {}, []
+    scanned = 0
+    for league in catalog:
+        sport = league["key"]
+        try:
+            events, _, fetched = sports_feed(sport, key)
+            upcoming = []
+            for event in events:
+                start = pd.to_datetime(event.get("commence_time"), utc=True, errors="coerce")
+                if pd.notna(start) and start > now and start.tz_convert("America/New_York").date() in (today, tomorrow):
+                    upcoming.append(event)
+            frames.append(odds_rows(upcoming, fetched))
+            event_queue.extend((event["commence_time"], sport, event["id"]) for event in upcoming)
+            scanned += 1
+        except FeedError as exc:
+            failures[league["title"]] = str(exc)
+            if str(exc) in ("Quota or rate limit reached", "API key rejected"):
+                break
+
+    # Give each active league one slot per round before requesting more events.
+    by_league = {}
+    for item in sorted(event_queue):
+        by_league.setdefault(item[1], []).append(item)
+    alternate_attempts = 0
+    if not set(failures.values()) & {"Quota or rate limit reached", "API key rejected"}:
+        ordered = sorted((index, *item) for items in by_league.values()
+                         for index, item in enumerate(items))
+        for _, _, sport, event_id in ordered[:alt_limit]:
+            alternate_attempts += 1
+            try:
+                event, _, fetched = sports_feed(
+                    sport, key, "alternate_spreads,alternate_totals", event_id=event_id)
+                frames.append(odds_rows([event], fetched))
+            except FeedError as exc:
+                failures[f"{sport} alternate lines"] = str(exc)
+                if str(exc) == "Quota or rate limit reached":
+                    break
+    frames = [frame for frame in frames if not frame.empty]
+    observed = pd.Timestamp.now(tz="UTC")
+    picks = pattern_candidates(pd.concat(frames, ignore_index=True), observed) if frames else []
+    with db:
+        db.executemany(
+            "INSERT OR IGNORE INTO pattern_picks VALUES (?, ?, ?, ?)",
+            [(p["sport"], p["event_id"], p["market"], json.dumps(p)) for p in picks],
+        )
+    return {"observed": observed.isoformat(), "scanned": scanned, "leagues": len(catalog),
+            "games": len(event_queue), "alternates": alternate_attempts, "failures": failures}
+
+
+def grade_patterns(key, db, now):
+    records = [json.loads(row[0]) for row in db.execute("SELECT payload FROM pattern_picks")]
+    by_sport = {}
+    for pick in records:
+        start = pd.Timestamp(pick["start"])
+        if pick["result"] == "PENDING" and now - pd.Timedelta(days=3) <= start <= now:
+            by_sport.setdefault(pick["sport"], []).append(pick)
+    unavailable = {}
+    for sport, picks in by_sport.items():
+        try:
+            events, _, _ = sports_feed(sport, key, scores=True)
+        except FeedError as exc:
+            unavailable[sport] = str(exc)
+            if str(exc) in ("Quota or rate limit reached", "API key rejected"):
+                break
+            continue
+        finals = {event["id"]: event for event in events}
+        with db:
+            for pick in picks:
+                event = finals.get(pick["event_id"])
+                if event is None:
+                    continue
+                result = game_result(pick, event)
+                if result in ("WIN", "LOSS", "PUSH"):
+                    pick["result"] = result
+                    db.execute(
+                        "UPDATE pattern_picks SET payload = ? WHERE sport = ? AND event_id = ? AND market = ?",
+                        (json.dumps(pick), sport, pick["event_id"], pick["market"]),
+                    )
+    return unavailable
+
+
+def run_pattern_cycle(key, db, now, alt_limit=12):
+    # A single scan per Eastern date, shared by all dashboard sessions.
+    slot = now.tz_convert("America/New_York").date().isoformat()
+    with db:
+        claim = db.execute("INSERT OR IGNORE INTO pattern_scans VALUES (?, ?, ?)",
+                           (slot, "running", now.isoformat()))
+    if claim.rowcount == 0:
+        status, payload = db.execute("SELECT status, payload FROM pattern_scans WHERE slot = ?", (slot,)).fetchone()
+        if status == "done":
+            return json.loads(payload)
+        if now - pd.Timestamp(payload) < pd.Timedelta(hours=1):
+            return None
+        with db:
+            claim = db.execute("UPDATE pattern_scans SET payload = ? WHERE slot = ? AND status = 'running' AND payload = ?",
+                               (now.isoformat(), slot, payload))
+        if claim.rowcount == 0:
+            return None
+    try:
+        scores = grade_patterns(key, db, now)
+        report = scan_patterns(key, db, now, alt_limit)
+        report["score_feeds"] = scores
+        if not report["scanned"] and report["failures"]:
+            raise FeedError(next(iter(report["failures"].values())))
+        with db:
+            db.execute("UPDATE pattern_scans SET status = 'done', payload = ? WHERE slot = ?",
+                       (json.dumps(report), slot))
+        return report
+    except Exception:
+        with db:
+            db.execute("DELETE FROM pattern_scans WHERE slot = ? AND status = 'running'", (slot,))
+        raise
+
+
+def show_pattern_board():
+    st.header("Paper picks")
+    key = odds_key()
+    if not key:
+        st.info("Add ODDS_API_KEY in Streamlit Secrets to start the automatic scan.")
+        return
+    now = pd.Timestamp.now(tz="UTC")
+    today = now.tz_convert("America/New_York").date()
+    try:
+        with closing(open_pattern_db(os.getenv("TROUT_PATTERN_DB", PATTERN_DB))) as db:
+            with st.spinner("Checking today’s and tomorrow’s games…"):
+                report = run_pattern_cycle(key, db, now)
+            records = [json.loads(row[0]) for row in db.execute("SELECT payload FROM pattern_picks")]
+    except (FeedError, sqlite3.Error) as exc:
+        st.error(f"Paper scan unavailable. {exc}" if isinstance(exc, FeedError) else
+                 "Paper scan unavailable. Check the journal storage connection.")
+        return
+    if report is None:
+        st.info("A scan is in progress. Reload this page to see its results.")
+        return
+    st.caption(f"{report['games']} games across {report['scanned']} of {report['leagues']} leagues checked "
+               f"· Alternate lines requested for {report['alternates']} games")
+    if report["failures"] or report["score_feeds"]:
+        with st.expander("Coverage and unavailable feeds"):
+            for name, issue in {**report["failures"], **report["score_feeds"]}.items():
+                st.write(f"{name} · {issue}")
+    day = st.radio("Slate", [today, today + pd.Timedelta(days=1)], horizontal=True,
+                   format_func=lambda date: date.strftime("%a, %b %d"))
+    slate = sorted([p for p in records if pd.Timestamp(p["start"]) > now
+                    and pd.Timestamp(p["start"]).tz_convert("America/New_York").date() == day],
+                   key=pattern_rank)
+    if not slate:
+        st.info("No upcoming paper picks qualified for this slate.")
+    columns = st.columns(2) if len(slate) > 1 else [st.container()]
+    for index, pick in enumerate(slate[:8]):
+        selection = pick["selection"]
+        if pick["market"] == "spreads":
+            selection += f" {pick['line']:+g}"
+        elif pick["market"] == "totals":
+            selection += f" {pick['line']:g}"
+        start = pd.Timestamp(pick["start"]).tz_convert("America/New_York")
+        with columns[index % len(columns)].container(border=True):
+            st.markdown(f"**{escape(selection)} · {pick['american_odds']:+d}**")
+            st.caption(f"{pick['game']} · {start.strftime('%I:%M %p ET')} · {pick['book']}")
+            if pick["cushion"] > 1e-8:
+                st.markdown(f"**+{pick['cushion']:g} points of room** vs. standard line {pick['reference']:g}")
+            if pick.get("standard_price") is not None:
+                st.caption(f"Same book’s standard-line odds at capture: {pick['standard_price']:+d}.")
+            st.write(f"Market estimate **{pick['chance']:.0f}%** · Break-even **{pick['break_even']:.0f}%**")
+            quote_time = pd.Timestamp(pick["quote_time"]).tz_convert("America/New_York")
+            st.caption(f"Paper price recorded at {quote_time.strftime('%b %d, %I:%M %p ET')}.")
+    if slate:
+        with st.expander(f"All {len(slate)} paper picks for this slate"):
+            table = pd.DataFrame(slate)[["sport", "game", "market", "selection", "line", "cushion",
+                                         "book", "american_odds", "chance", "break_even"]]
+            table.columns = ["League", "Game", "Market", "Pick", "Line", "Extra room",
+                             "Book", "Odds", "Market %", "Break-even %"]
+            st.dataframe(table, hide_index=True, use_container_width=True)
+    st.caption("Paper prices are frozen on first capture. Market estimates use at least two other books "
+               "and exclude sportsbook margin. A wider line can come at a higher price.")
+    st.subheader("Pattern results")
+    summary = pattern_summary(records)
+    if summary:
+        st.dataframe(summary, hide_index=True, use_container_width=True)
+    else:
+        st.info("Patterns will appear after the first paper picks settle.")
+    pending = sum(p["result"] == "PENDING" and pd.Timestamp(p["start"]) <= now for p in records)
+    if pending:
+        st.caption(f"{pending} started picks awaiting a supported final score.")
+    if records:
+        st.download_button("Export paper journal", pd.DataFrame(records).to_csv(index=False),
+                           "trout_paper_journal.csv", "text/csv")
+
+
+def pattern_cli():
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Scan all active game leagues and grade paper picks.")
+    parser.add_argument("--paper-scan", action="store_true")
+    parser.add_argument("--grade-only", action="store_true", help="Refresh finals without scanning odds.")
+    parser.add_argument("--alternate-events", type=int, choices=range(0, 101), default=12,
+                        metavar="0–100")
+    args = parser.parse_args()
+    key = odds_key()
+    if not key:
+        parser.exit(1, "Set ODDS_API_KEY in the environment or Streamlit Secrets.\n")
+    try:
+        with closing(open_pattern_db(os.getenv("TROUT_PATTERN_DB", PATTERN_DB))) as db:
+            now = pd.Timestamp.now(tz="UTC")
+            report = ({"score_feeds": grade_patterns(key, db, now)} if args.grade_only
+                      else run_pattern_cycle(key, db, now, args.alternate_events))
+    except FeedError as exc:
+        parser.exit(1, f"Paper scan unavailable. {exc}\n")
+    except sqlite3.Error:
+        parser.exit(1, "Paper scan unavailable. Check the journal storage connection.\n")
+    print(json.dumps(report or {"status": "Scan in progress"}))
+
+
 if __name__ == "__main__":
-    main()
+    if "--paper-scan" in sys.argv[1:]:
+        pattern_cli()
+    else:
+        main()
+
