@@ -3508,6 +3508,75 @@ def pattern_summary(records):
     return sorted(summary, key=lambda row: (row["League"], row["Market"], row["Side"], row["Line"]))
 
 
+PATTERN_TEST_SIZE = 30
+PATTERN_TEST_VERSION = 1
+
+
+def paper_test_stats(picks):
+    wins = sum(p["result"] == "WIN" for p in picks)
+    losses = sum(p["result"] == "LOSS" for p in picks)
+    profit = sum(sports_profit(1, p["decimal_odds"], p["result"]) for p in picks)
+    return {"wins": wins, "losses": losses, "roi": profit / len(picks) if picks else None}
+
+
+def update_pattern_tests(db, records, now):
+    """Freeze each rule before collecting its independent forward sample."""
+    grouped = {}
+    for pick in records:
+        label = pattern_label(pick)
+        group = grouped.setdefault(label, [])
+        if pick["result"] in ("WIN", "LOSS", "PUSH") and pd.Timestamp(pick["start"]) < now:
+            group.append(pick)
+
+    output = {}
+    # Serialize updates from the dashboard and any scheduled scanner.
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        stored = dict(db.execute("SELECT label, payload FROM pattern_tests WHERE version = ?",
+                                 (PATTERN_TEST_VERSION,)))
+        for label, settled in grouped.items():
+            settled.sort(key=lambda p: (pd.Timestamp(p["start"]), p["event_id"]))
+            key = json.dumps(label)
+            test = json.loads(stored[key]) if key in stored else None
+            if test is None:
+                earlier = paper_test_stats(settled)
+                if earlier["wins"] + earlier["losses"] < PATTERN_TEST_SIZE:
+                    output[label] = {"status": "Collecting earlier results", "earlier": earlier}
+                    continue
+                test = {"earlier": earlier, "frozen": now.isoformat(),
+                        "status": "Forward test" if earlier["roi"] > 0 else "Earlier sample fell short"}
+            if test["status"] == "Forward test":
+                freeze = pd.Timestamp(test["frozen"])
+                later = [p for p in settled if pd.Timestamp(p["observed"]) >= freeze]
+                decisions = [p for p in later if p["result"] != "PUSH"]
+                if len(decisions) >= PATTERN_TEST_SIZE:
+                    last = decisions[PATTERN_TEST_SIZE - 1]
+                    boundary = (pd.Timestamp(last["start"]), last["event_id"])
+                    later = [p for p in later if (pd.Timestamp(p["start"]), p["event_id"]) <= boundary]
+                test["later"] = paper_test_stats(later)
+                if len(decisions) >= PATTERN_TEST_SIZE:
+                    test["status"] = "Passed forward test" if test["later"]["roi"] > 0 else "Forward test fell short"
+            encoded = json.dumps(test)
+            if stored.get(key) != encoded:
+                db.execute("INSERT OR REPLACE INTO pattern_tests VALUES (?, ?, ?)",
+                           (PATTERN_TEST_VERSION, key, encoded))
+            output[label] = test
+    return output
+
+
+def pattern_test_rows(tests):
+    rows = []
+    for (league, market, side, line, chance), test in sorted(tests.items()):
+        row = {"League": league, "Market": market, "Side": side, "Line": line,
+               "Market estimate": chance, "Status": test["status"]}
+        for name, field in (("Earlier", "earlier"), ("Later", "later")):
+            stats = test.get(field)
+            row[f"{name} W–L"] = f"{stats['wins']}–{stats['losses']}" if stats else "—"
+            row[f"{name} ROI"] = f"{stats['roi']:+.1%}" if stats and stats["roi"] is not None else "—"
+        rows.append(row)
+    return rows
+
+
 def open_pattern_db(path):
     db = sqlite3.connect(path, timeout=15)
     with db:
@@ -3516,6 +3585,8 @@ def open_pattern_db(path):
             PRIMARY KEY (sport, event_id, market))""")
         db.execute("""CREATE TABLE IF NOT EXISTS pattern_scans (
             slot TEXT PRIMARY KEY, status TEXT NOT NULL, payload TEXT)""")
+        db.execute("""CREATE TABLE IF NOT EXISTS pattern_tests (
+            version INTEGER, label TEXT, payload TEXT NOT NULL, PRIMARY KEY (version, label))""")
     return db
 
 
@@ -3650,6 +3721,7 @@ def show_pattern_board():
             with st.spinner("Checking today’s and tomorrow’s games…"):
                 report = run_pattern_cycle(key, db, now)
             records = [json.loads(row[0]) for row in db.execute("SELECT payload FROM pattern_picks")]
+            tests = update_pattern_tests(db, records, now)
     except (FeedError, sqlite3.Error) as exc:
         st.error(f"Paper scan unavailable. {exc}" if isinstance(exc, FeedError) else
                  "Paper scan unavailable. Check the journal storage connection.")
@@ -3665,9 +3737,10 @@ def show_pattern_board():
                 st.write(f"{name} · {issue}")
     day = st.radio("Slate", [today, today + pd.Timedelta(days=1)], horizontal=True,
                    format_func=lambda date: date.strftime("%a, %b %d"))
+    passed = {label for label, test in tests.items() if test["status"] == "Passed forward test"}
     slate = sorted([p for p in records if pd.Timestamp(p["start"]) > now
                     and pd.Timestamp(p["start"]).tz_convert("America/New_York").date() == day],
-                   key=pattern_rank)
+                   key=lambda pick: (pattern_label(pick) not in passed, pattern_rank(pick)))
     if not slate:
         st.info("No upcoming paper picks qualified for this slate.")
     columns = st.columns(2) if len(slate) > 1 else [st.container()]
@@ -3681,6 +3754,10 @@ def show_pattern_board():
         with columns[index % len(columns)].container(border=True):
             st.markdown(f"**{escape(selection)} · {pick['american_odds']:+d}**")
             st.caption(f"{pick['game']} · {start.strftime('%I:%M %p ET')} · {pick['book']}")
+            if pattern_label(pick) in passed:
+                result = tests[pattern_label(pick)]["later"]
+                st.caption(f"Passed forward paper test · {result['wins']}–{result['losses']} "
+                           f"· {result['roi']:+.1%} paper ROI")
             if pick["cushion"] > 1e-8:
                 st.markdown(f"**+{pick['cushion']:g} points of room** vs. standard line {pick['reference']:g}")
             if pick.get("standard_price") is not None:
@@ -3698,6 +3775,11 @@ def show_pattern_board():
     st.caption("Paper prices are frozen on first capture. Market estimates use at least two other books "
                "and exclude sportsbook margin. A wider line can come at a higher price.")
     st.subheader("Pattern results")
+    st.caption("A pattern needs 30 earlier wins or losses and positive paper ROI to start a forward test. "
+               "It moves up the board after 30 later wins or losses with positive paper ROI. "
+               "Later picks must be captured after the rule is frozen. This is an initial screen.")
+    if tests:
+        st.dataframe(pattern_test_rows(tests), hide_index=True, use_container_width=True)
     summary = pattern_summary(records)
     if summary:
         st.dataframe(summary, hide_index=True, use_container_width=True)
@@ -3728,6 +3810,8 @@ def pattern_cli():
             now = pd.Timestamp.now(tz="UTC")
             report = ({"score_feeds": grade_patterns(key, db, now)} if args.grade_only
                       else run_pattern_cycle(key, db, now, args.alternate_events))
+            records = [json.loads(row[0]) for row in db.execute("SELECT payload FROM pattern_picks")]
+            update_pattern_tests(db, records, now)
     except FeedError as exc:
         parser.exit(1, f"Paper scan unavailable. {exc}\n")
     except sqlite3.Error:
