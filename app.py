@@ -505,13 +505,22 @@ def show_sports_journal(api_key):
         lo, hi = wilson(wins, len(decisive))
         st.caption(f"Win rate: {100 * wins / len(decisive):.1f}% from {len(decisive)} decisions; "
                    f"95% interval {100 * lo:.1f} to {100 * hi:.1f}%. Overlapping bets can be correlated.")
+    if "front_tier" in settled:
+        tiers = {"Best paper pick": "Qualifying", "Easier option": "Qualifying", "DEFAULT": "DEFAULT"}
+        comparison = settled.assign(group=settled.front_tier.map(tiers)).dropna(subset=["group"])
+        if not comparison.empty:
+            grouped = comparison.groupby("group").agg(
+                entries=("stake", "size"), risked=("stake", "sum"), net=("net_pnl", "sum"))
+            grouped["Paper ROI"] = (grouped.net / grouped.risked).map("{:+.1%}".format)
+            st.caption("NFL props · qualifying picks and DEFAULT picks")
+            st.dataframe(grouped[["entries", "Paper ROI"]], use_container_width=True)
     st.dataframe(frame, use_container_width=True)
     st.download_button("Save sports paper journal CSV", frame.to_csv(index=False), "sports_paper_journal.csv", "text/csv")
     st.caption("Automatic settlement uses final game scores available for the last three days. "
                "Player props, postponed games, special rules and voids need manual review.")
 
 
-def show_sports(sport_name="NFL", sport="americanfootball_nfl", markets="h2h,spreads,totals"):
+def show_sports(sport_name="NFL", sport="americanfootball_nfl", markets="h2h,spreads,totals", *, game_lines_only=False):
     st.header(f"{sport_name} • Odds research")
     try:
         api_key = st.secrets.get("ODDS_API_KEY", "")
@@ -536,7 +545,7 @@ def show_sports(sport_name="NFL", sport="americanfootball_nfl", markets="h2h,spr
         return
     st.caption(f"The Odds API | Fetched {fetched} | Credits remaining at fetch: {quota}. "
                "Game lines request up to 3 credits; props add credits; final scores request up to 2 per sport.")
-    mode = st.radio("Markets", ["Game lines", "Player props"] if sport in ("americanfootball_nfl", "baseball_mlb") else ["Game lines"], horizontal=True)
+    mode = st.radio("Markets", ["Game lines", "Player props"] if not game_lines_only and sport in ("americanfootball_nfl", "baseball_mlb") else ["Game lines"], horizontal=True)
     if mode == "Player props" and events:
         event_map = {e["id"]: e for e in events}
         selected_event = st.selectbox("Game", list(event_map), format_func=lambda k:
@@ -1867,7 +1876,8 @@ def main():
     """, unsafe_allow_html=True)
     pages = ["All-sports leaderboard", "Sport sections", "Kalshi tennis", "Table tennis", "Paper journal", "BTC contract tracking", "Kalshi all crypto", "BTC trading"]
     labels = dict(zip(pages, ["🏠 Scoreboard", "🏟️ Best by sport", "🎾 Kalshi tennis", "🏓 Table tennis", "📒 Practice picks", "₿ BTC tracking", "🪙 Crypto markets", "📈 BTC research"]))
-    pages[:0] = ["Paper picks", "Today’s calls", "NBA Prop Test Bench", "Replay & Results"]
+    pages[:0] = ["Sports front page", "Paper picks", "Today’s calls", "NBA Prop Test Bench", "Replay & Results"]
+    labels["Sports front page"] = "🏠 Front page"
     labels["Paper picks"] = "Paper picks"
     labels["NBA Prop Test Bench"] = "NBA Prop Test Bench"
     labels.update({"Today’s calls": "🏠 Today’s calls", "Replay & Results": "📊 Replay & Results"})
@@ -1875,6 +1885,9 @@ def main():
     labels["Published Picks"] = "📋 Published Picks"
     section = st.sidebar.radio("Where would you like to go?", pages, format_func=lambda p: labels[p], key="research_area")
     st.sidebar.caption("Prices and market estimates, not guaranteed predictions. Export journals before closing: sessions can reset.")
+    if section == "Sports front page":
+        show_sports_front()
+        return
     if section == "Paper picks":
         show_pattern_board()
         return
@@ -3308,7 +3321,387 @@ def player_context(rows, market_label, event_id):
 
 
 
-def sports_workspace(combined):
+NFL_PROP_TYPES = {
+    "player_pass_yds": ("Passing yards", "passing_yards", "attempts", 20),
+    "player_rush_yds": ("Rushing yards", "rushing_yards", "carries", 7.5),
+    "player_reception_yds": ("Receiving yards", "receiving_yards", "targets", 10),
+    "player_receptions": ("Receptions", "receptions", "targets", 1),
+}
+NFL_PROP_MIN_PRICE = 1 + 100 / 160
+NFL_DATA = "https://github.com/nflverse/nflverse-data/releases/download/"
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def nfl_front_csv(url, columns):
+    try:
+        with urlopen(url, timeout=12) as response:
+            return pd.read_csv(response, usecols=columns)
+    except (OSError, ValueError) as exc:
+        raise FeedError("NFL reference data unavailable.") from exc
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def nfl_front_events(key):
+    return get_json("https://api.the-odds-api.com/v4/sports/americanfootball_nfl/events?"
+                    + urlencode({"apiKey": key}))[0]
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def nfl_front_injuries():
+    body, _, fetched = get_json("https://site.api.espn.com/apis/site/v2/sports/football/nfl/injuries")
+    stamp = pd.to_datetime(body.get("timestamp"), utc=True, errors="coerce")
+    if (body.get("status") != "success" or not isinstance(body.get("injuries"), list)
+            or pd.isna(stamp) or pd.Timestamp(fetched) - stamp > pd.Timedelta(hours=6)):
+        raise FeedError("Current injury report unavailable.")
+    return {team["displayName"]: team["injuries"] for team in body["injuries"]
+            if team.get("displayName") and isinstance(team.get("injuries"), list)}
+
+
+@st.cache_data(ttl=900, show_spinner=False)
+def nfl_front_forecast(lat, lon, kickoff_hour):
+    params = dict(latitude=lat, longitude=lon, timezone="GMT", wind_speed_unit="mph",
+                  hourly="wind_speed_10m,wind_gusts_10m,precipitation,temperature_2m",
+                  start_date=kickoff_hour[:10], end_date=kickoff_hour[:10])
+    body, _, _ = get_json("https://api.open-meteo.com/v1/forecast?" + urlencode(params))
+    hourly = body["hourly"]
+    index = hourly["time"].index(kickoff_hour)
+    values = [hourly[name][index] for name in params["hourly"].split(",")]
+    if any(value is None or not math.isfinite(value) for value in values):
+        raise FeedError("Kickoff forecast incomplete.")
+    wind, gust, rain, temperature = values
+    label = f"Kickoff forecast · {wind:.0f} mph wind, {gust:.0f} mph gusts, {rain:.1f} mm precipitation, {temperature * 1.8 + 32:.0f}°F"
+    return label, wind >= 18 or gust >= 28 or rain >= 2 or temperature <= -7
+
+
+def nfl_front_weather(game, kickoff):
+    if game is None:
+        return "Venue or kickoff weather unavailable", True
+    if game.roof == "dome":
+        return "Dome", False
+    try:
+        stadiums = nfl_front_csv(
+            "https://raw.githubusercontent.com/greerreNFL/Stadiums/main/data/stadiums.csv",
+            ("stadium_id", "lat", "lon", "roof_type"))
+        stadium = stadiums[stadiums.stadium_id == game.stadium_id].iloc[0]
+        roof = str(stadium.roof_type).lower()
+        if roof == "dome":
+            return "Dome", False
+        if not np.isfinite([stadium.lat, stadium.lon]).all():
+            raise ValueError()
+        label, watch = nfl_front_forecast(stadium.lat, stadium.lon, kickoff.strftime("%Y-%m-%dT%H:00"))
+        if "retract" in roof or game.roof in ("open", "closed"):
+            return label + " · Roof status unconfirmed", True
+        return label, watch
+    except (FeedError, ValueError, TypeError, KeyError, IndexError):
+        return "Kickoff weather unavailable", True
+
+
+def nfl_front_history(stats, name, teams, market, kickoff):
+    _, stat, volume, _ = NFL_PROP_TYPES[market]
+    appearances = stats[(stats.name_key == name) & (stats.kickoff < kickoff)
+                        & stats.team.isin(teams)].sort_values("kickoff", ascending=False)
+    if appearances.player_id.nunique() != 1:
+        return None, []
+    team = appearances.iloc[0].team
+    appearances = appearances[appearances.team == team].dropna(subset=[stat, volume]).head(20)
+    workload = appearances[volume].head(3).median()
+    # Use observed workload as the role proxy. No inferred zeros for missing box-score rows.
+    radius = max(2, workload * .35)
+    comparable = appearances[appearances[volume].between(max(0, workload - radius), workload + radius)]
+    return team, comparable[stat].head(12).tolist() if workload > 0 else []
+
+
+def nfl_front_injury_status(reports, team, player, market, event):
+    report = reports.get(team)
+    if report is None:
+        return "Current team injury coverage unavailable", True
+    flags = []
+    uncertain = False
+    for item in report:
+        athlete = item.get("athlete", {})
+        name = athlete.get("displayName", "")
+        status = str(item.get("status") or "Unknown")
+        if status.lower() in ("active", "healthy", "available"):
+            continue
+        if prop_name(name) == player:
+            flags.append(f"{name} · {status}")
+            uncertain = True
+        else:
+            position = athlete.get("position", {}).get("abbreviation")
+            relevant = {"QB", "OT", "OG", "C", "OL", "G", "T"}
+            relevant |= {"RB", "FB"} if market == "player_rush_yds" else {"WR", "TE", "RB"}
+            stamp = pd.to_datetime(item.get("date"), utc=True, errors="coerce")
+            if position in relevant and pd.notna(stamp) and pd.Timedelta(0) <= event - stamp <= pd.Timedelta(days=7):
+                flags.append(f"{name} ({position}) · {status}")
+                uncertain = True
+    return "; ".join(flags) if flags else "No relevant flag in ESPN injury feed", uncertain
+
+
+def nfl_front_rank(cards):
+    qualified = sorted((card for card in cards if not card["missed"] and not card["watch"]),
+                       key=lambda card: (-card["rate"], -card["cushion_ratio"], -card["decimal_odds"]))
+    # Compare DEFAULT lines by their fraction of the player's sample median across prop units.
+    defaults = [] if qualified else sorted(
+        (card for card in cards if card["relative_line"] is not None),
+        key=lambda card: (card["relative_line"], -card["rate"], -card["decimal_odds"]))[:3]
+    if not qualified and len(defaults) < 3:
+        # Without a baseline, absolute lines are comparable only within the same prop type.
+        fallback = sorted((card for card in cards if card["relative_line"] is None),
+                          key=lambda card: (card["base_market"], card["line"], -card["decimal_odds"]))
+        while fallback and len(defaults) < 3:
+            heads = list({card["base_market"]: card for card in reversed(fallback)}.values())
+            best = max(heads, key=lambda card: card["decimal_odds"])
+            defaults.append(best)
+            fallback.remove(best)
+    shown = {nfl_front_card_id(card) for card in [*qualified, *defaults]}
+    remainder = [card for card in cards if nfl_front_card_id(card) not in shown]
+    watch = sorted((card for card in remainder if card["watch"]),
+                   key=lambda card: (len(card["missed"]), -card["rate"], -card["cushion_ratio"]))
+    longshots = sorted((card for card in remainder if not card["watch"]),
+                       key=lambda card: (-card["rate"], -card["cushion_ratio"], -card["decimal_odds"]))
+    return qualified, defaults, watch, longshots
+
+
+def nfl_front_card_id(card):
+    return card["event_id"], card["player"], card["base_market"], card["line"]
+
+
+def nfl_front_evaluate(quote_row, profile, injury, weather):
+    card = dict(quote_row)
+    market = card["market"].removesuffix("_alternate")
+    label, _, _, margin = NFL_PROP_TYPES[market]
+    sample = sorted(profile)
+    projection = float(np.quantile(sample, .40)) if sample else None
+    typical = float(np.median(sample)) if sample else 0
+    line = float(card["line"])
+    hits = sum(yards > line for yards in sample)
+    rate = hits / len(sample) if sample else 0
+    cushion = projection - line if projection is not None else None
+    maximum = min(projection - margin, sample[len(sample) - math.ceil(.75 * len(sample))] - .5) if sample else None
+    maximum = math.floor(maximum * 2) / 2 if maximum is not None and maximum >= 0 else None
+    missed = []
+    if len(sample) < 8:
+        missed.append("fewer than 8 comparable games")
+    if rate < .75:
+        missed.append("below 75% at this exact line")
+    if cushion is None or cushion < margin:
+        missed.append(f"{margin:g} minimum cushion")
+    if card["decimal_odds"] < NFL_PROP_MIN_PRICE:
+        missed.append("price shorter than −160")
+    card.update(base_market=market, label=label, projection=projection, hits=hits, sample=len(sample),
+                rate=rate, cushion=cushion, cushion_ratio=cushion / margin if cushion is not None else -math.inf,
+                relative_line=line / typical if typical > 0 else None, max_line=maximum,
+                missed=missed, watch=[label for label, flag in (injury, weather) if flag],
+                injury=injury[0], weather=weather[0])
+    return card
+
+
+def nfl_front_scan(key, events):
+    from concurrent.futures import ThreadPoolExecutor
+
+    markets = list(NFL_PROP_TYPES)
+    nfl = "americanfootball_nfl"
+
+    def fetch_event(event):
+        try:
+            body, _, fetched = sports_feed(nfl, key, ",".join(markets + [m + "_alternate" for m in markets]), event["id"])
+            return odds_rows([body], fetched), None
+        except FeedError as error:
+            if "unavailable for this plan" not in str(error) and "HTTP 422" not in str(error):
+                return pd.DataFrame(), str(error)
+            try:
+                body, _, fetched = sports_feed(nfl, key, ",".join(markets), event["id"])
+                return odds_rows([body], fetched), "Alternate lines unavailable"
+            except FeedError as fallback_error:
+                return pd.DataFrame(), str(fallback_error)
+
+    coverage = []
+    try:
+        teams = nfl_front_csv("https://raw.githubusercontent.com/nflverse/nflfastR-data/master/teams_colors_logos.csv",
+                              ("team_abbr", "team_name"))
+        team_codes = dict(zip(teams.team_name, teams.team_abbr))
+        schedules = nfl_front_csv(NFL_DATA + "schedules/games.csv",
+                                 ("game_id", "season", "home_team", "away_team", "gameday", "gametime",
+                                  "home_score", "away_score", "roof", "stadium_id"))
+        starts = pd.to_datetime(schedules.gameday + " " + schedules.gametime, errors="coerce")
+        schedules = schedules.assign(kickoff=starts.dt.tz_localize("America/New_York", ambiguous="NaT",
+                                                                    nonexistent="NaT").dt.tz_convert("UTC"))
+    except FeedError:
+        team_codes, schedules = {}, pd.DataFrame()
+        coverage.append("NFL schedule/team lookup unavailable.")
+    stats = pd.DataFrame()
+    if not schedules.empty:
+        season = max(pd.Timestamp(e["commence_time"]).tz_convert("America/New_York").date() for e in events)
+        season = season.year - (season.month <= 2)
+        columns = ("player_id", "player_display_name", "team", "game_id", "attempts", "carries", "targets",
+                   "passing_yards", "rushing_yards", "receiving_yards", "receptions")
+        years = []
+        for year in (season, season - 1):
+            try:
+                years.append(nfl_front_csv(NFL_DATA + f"stats_player/stats_player_week_{year}.csv", columns))
+            except FeedError:
+                coverage.append(f"{year} NFL player logs unavailable.")
+        if years:
+            finals = schedules.dropna(subset=["home_score", "away_score"])
+            stats = pd.concat(years, ignore_index=True).merge(finals[["game_id", "kickoff"]], on="game_id")
+            stats["name_key"] = stats.player_display_name.fillna("").map(prop_name)
+    try:
+        injuries = nfl_front_injuries()
+    except FeedError:
+        injuries = {}
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        quotes = list(pool.map(fetch_event, events))
+    cards = []
+    for event, (frame, issue) in zip(events, quotes):
+        if issue:
+            coverage.append(f"{event['away_team']} @ {event['home_team']} · {issue}")
+        frame = eligible_quotes(frame)
+        if frame.empty:
+            continue
+        # The feed also carries milestones. Accept explicit Over quotes only; preserve exact settlement.
+        frame = frame.loc[frame.selection.eq("Over") & pd.to_numeric(frame.line, errors="coerce").notna()].copy()
+        if frame.empty:
+            continue
+        frame["base_market"] = frame.market.str.removesuffix("_alternate")
+        frame = frame[frame.base_market.isin(NFL_PROP_TYPES)].sort_values("decimal_odds", ascending=False)
+        frame = frame.drop_duplicates(["base_market", "player", "line"])
+        kickoff = pd.Timestamp(event["commence_time"])
+        codes = {team_codes.get(event["away_team"]): event["away_team"],
+                 team_codes.get(event["home_team"]): event["home_team"]}
+        matched = schedules[(schedules.home_team == team_codes.get(event["home_team"]))
+                            & (schedules.away_team == team_codes.get(event["away_team"]))
+                            & ((schedules.kickoff - kickoff).abs() <= pd.Timedelta(hours=2))] if not schedules.empty else schedules
+        schedule = matched.iloc[0] if len(matched) == 1 else None
+        weather = nfl_front_weather(schedule, kickoff)
+        profiles = {}
+        for row in frame.to_dict("records"):
+            market = row["base_market"]
+            player = prop_name(row["player"])
+            lookup = (player, market)
+            if lookup not in profiles:
+                team, profile = (nfl_front_history(stats, player, codes, market, kickoff)
+                                 if not stats.empty and player else (None, []))
+                injury = nfl_front_injury_status(injuries, codes.get(team), player, market, kickoff)
+                profiles[lookup] = profile, injury
+            profile, injury = profiles[lookup]
+            cards.append(nfl_front_evaluate(row, profile, injury, weather))
+    return cards, coverage
+
+
+def render_nfl_front_card(card, badge):
+    card_id = nfl_front_card_id(card)
+    units = "catches" if card["base_market"] == "player_receptions" else "yd"
+    with st.container(border=True):
+        st.markdown(f"**{badge}{' · 👀 Watch' if card['watch'] and badge != '👀 Watch' else ''}**")
+        st.text(f"{card['player']} · Over {card['line']:g} {units} · {card['american_odds']:+d}")
+        st.caption(f"{card['label']} · {card['book']} · {card['game']} · Break-even {100 / card['decimal_odds']:.1f}%")
+        quoted = pd.Timestamp(card["quote_time"]).tz_convert("America/New_York")
+        st.caption(f"Price updated {quoted.strftime('%-I:%M %p ET')}")
+        if card["sample"]:
+            st.write(f"**{card['cushion']:+.1f} {units} cushion** · "
+                     f"**{card['hits']} of {card['sample']}** comparable games cleared this line")
+        else:
+            st.caption("Comparable-game estimate unavailable.")
+        if not card["missed"]:
+            prefix = "If flags clear, paper-test" if card["watch"] else "Paper-test"
+            st.write(f"**{prefix} through {card['max_line']:g} {units} at −160 or better**")
+            st.caption("Range applies only when that line and price are available.")
+        else:
+            st.caption("Missed: " + "; ".join(card["missed"]))
+        st.caption(f"Injury: {card['injury']} · Weather: {card['weather']}")
+        journal = st.session_state.setdefault("sports_journal", [])
+        logged = any(entry.get("front_prop_id") == repr(card_id) for entry in journal)
+        if st.button("Logged" if logged else "Log $1 paper pick", key=f"prop-{card_id}", disabled=logged):
+            if not eligible_quotes(pd.DataFrame([card])).empty:
+                journal.append(dict(card, stake=1.0, result="MANUAL", front_tier=badge,
+                                    missed="; ".join(card["missed"]), watch="; ".join(card["watch"]),
+                                    front_prop_id=repr(card_id), logged_at=pd.Timestamp.now(tz="UTC").isoformat()))
+                st.rerun()
+            else:
+                st.warning("Price expired. Refresh before logging.")
+
+
+def show_nfl_front_props():
+    st.header("NFL player props")
+    st.caption("Passing yards · Rushing yards · Receiving yards · Receptions")
+    key = odds_key()
+    if not key:
+        st.info("Add ODDS_API_KEY to load current props.")
+        return
+    today = pd.Timestamp.now(tz="America/New_York").date()
+    day = st.date_input("NFL prop slate (ET)", value=today, min_value=today,
+                        max_value=today + pd.Timedelta(days=6), key="nfl_front_day")
+    if st.button("Scan NFL props", type="primary"):
+        try:
+            now = pd.Timestamp.now(tz="UTC")
+            events = [event for event in nfl_front_events(key) if pd.Timestamp(event["commence_time"]) > now
+                      and pd.Timestamp(event["commence_time"]).tz_convert("America/New_York").date() == day]
+            with st.spinner("Checking odds, recent workloads, injuries and kickoff weather…"):
+                st.session_state["nfl_front_board"] = (day, *nfl_front_scan(key, events)) if events else (day, [], [])
+        except FeedError as error:
+            st.warning(f"NFL props unavailable · {error}")
+    saved = st.session_state.get("nfl_front_board")
+    if not saved or saved[0] != day:
+        st.caption("Scan the selected slate. Each game can use up to eight odds credits.")
+        return
+    _, snapshot, coverage = saved
+    if coverage:
+        with st.expander("Feed coverage"):
+            for issue in coverage:
+                st.write(issue)
+    fresh = eligible_quotes(pd.DataFrame(snapshot))
+    if fresh.empty:
+        st.info("No fresh upcoming Over quotes for this slate. Scan again to update prices.")
+        return
+    qualified, defaults, watch, longshots = nfl_front_rank(fresh.to_dict("records"))
+    if qualified:
+        render_nfl_front_card(qualified[0], "Best paper pick")
+        if len(qualified) > 1:
+            with st.expander(f"Easier options ({len(qualified) - 1})", expanded=True):
+                for card in qualified[1:5]:
+                    render_nfl_front_card(card, "Easier option")
+                if len(qualified) > 5 and st.checkbox("Show remaining easier options"):
+                    for card in qualified[5:]:
+                        render_nfl_front_card(card, "Easier option")
+    else:
+        for card in defaults:
+            render_nfl_front_card(card, "DEFAULT")
+        st.caption("Defaults favor the lowest lines relative to comparable-game median production. "
+                   "Without a comparable baseline, the lowest line within an unrepresented market can fill an open slot.")
+    for label, group in (("👀 Watch", watch), ("Hail Mary", longshots)):
+        if group:
+            with st.expander(f"{label} ({len(group)})", expanded=label == "👀 Watch"):
+                for card in group[:3]:
+                    render_nfl_front_card(card, label)
+                if len(group) > 3 and st.checkbox(f"Show remaining {label} options"):
+                    for card in group[3:]:
+                        render_nfl_front_card(card, label)
+    with st.expander("How the prop filters work"):
+        st.write("The projection is the 40th percentile of up to 12 recent same-team games with similar "
+                 "attempts, carries or targets. The bot requires at least eight comparable games and at "
+                 "least 75% clearing the exact line.")
+        st.write("Minimum cushions are 20 passing yards, 7.5 rushing yards, 10 receiving yards and one catch. "
+                 "Kickoff weather and injury flags are checked at scan time. Historical hit counts are descriptive.")
+        st.link_button("Official NFL injury report", "https://www.nfl.com/injuries/")
+
+
+def show_sports_front():
+    show_nfl_front_props()
+    st.header("NFL game lines")
+    if st.button("NFL moneylines, spreads and totals", key="front_nfl_lines"):
+        st.session_state["front_market_section"] = "NFL"
+        st.rerun()
+    if st.session_state.get("front_market_section") == "NFL":
+        show_sports(game_lines_only=True)
+    st.header("Other sports")
+    if st.button("Browse other sports", key="front_other_sports"):
+        st.session_state["front_market_section"] = "Other"
+        st.rerun()
+    if st.session_state.get("front_market_section") == "Other":
+        sports_workspace(False, exclude_nfl=True)
+
+
+def sports_workspace(combined, *, exclude_nfl=False):
     key = odds_key()
     st.header("Your sports dashboard" if combined else "Find your sport")
     st.write("Choose a sport, compare picks, and see what the numbers mean.")
@@ -3325,6 +3718,8 @@ def sports_workspace(combined):
     except (FeedError, ValueError, TypeError):
         st.error("Could not load the sports catalog. Check your key and feed access.")
         return
+    if exclude_nfl:
+        catalog = [sport for sport in catalog if sport["key"] != "americanfootball_nfl"]
     if not catalog:
         st.info("No active sports returned by the provider.")
         return
