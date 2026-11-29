@@ -1824,7 +1824,18 @@ def main():
       background:radial-gradient(ellipse at 90% 5%,#0f766e19,transparent 42%),
         linear-gradient(155deg,#0e749015,#94a3b819);
     }
-    [data-testid="stSidebar"] {background:linear-gradient(170deg,#0e749018,#0f766e18)}
+    [data-testid="stSidebar"] {background:#101e33;color:#f4f8ff;border-right:1px solid #536987}
+    [data-testid="stSidebar"] :is(p, label, button, [data-testid="stMarkdownContainer"]) {color:#f4f8ff}
+    [data-testid="stSidebar"] [role="radiogroup"] label {
+      min-height:44px;padding:.25rem .5rem;align-items:center;
+    }
+    [data-testid="stSidebar"] [role="radiogroup"] label p {font-size:1rem;line-height:1.4}
+    [data-testid="stSidebar"] [role="radiogroup"] label:has(input:checked) {
+      background:#234568;border-radius:8px;
+    }
+    [data-testid="stSidebar"] [role="radiogroup"] label:focus-within {
+      outline:2px solid #a6ecd6;outline-offset:2px;
+    }
     [data-testid="stVerticalBlockBorderWrapper"] {
       background:#0f766e09;border-color:#0f766e44;
     }
@@ -1863,7 +1874,6 @@ def main():
     .trout-card strong {color:#9cf7db}
     [data-testid="stVerticalBlockBorderWrapper"] {border-radius:18px}
     .stButton>button {min-height:48px;font-weight:600}
-    [data-testid="stSidebar"] {border-right:1px solid #64748b33}
     h1 {letter-spacing:-1.4px} h2 {letter-spacing:-.5px}
     div[data-testid="stMetric"] {border:1px solid #3b4758;border-radius:12px;padding:16px}
     .stButton>button {border-radius:8px}
@@ -1883,7 +1893,17 @@ def main():
     labels.update({"Today’s calls": "🏠 Today’s calls", "Replay & Results": "📊 Replay & Results"})
     pages.append("Published Picks")
     labels["Published Picks"] = "📋 Published Picks"
-    section = st.sidebar.radio("Where would you like to go?", pages, format_func=lambda p: labels[p], key="research_area")
+    current_page = st.session_state.get("selected_research_page", pages[0])
+    st.session_state["research_area"] = current_page
+    st.session_state["main_research_area"] = current_page
+
+    def change_page(widget_key):
+        st.session_state["selected_research_page"] = st.session_state[widget_key]
+
+    st.selectbox("Go to", pages, format_func=lambda p: labels[p], key="main_research_area",
+                 on_change=change_page, args=("main_research_area",))
+    section = st.sidebar.radio("Where would you like to go?", pages, format_func=lambda p: labels[p],
+                               key="research_area", on_change=change_page, args=("research_area",))
     st.sidebar.caption("Prices and market estimates, not guaranteed predictions. Export journals before closing: sessions can reset.")
     if section == "Sports front page":
         show_sports_front()
