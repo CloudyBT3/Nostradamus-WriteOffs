@@ -1884,8 +1884,8 @@ def main():
       <p>Paper picks, market prices, and results across sports.</p>
     </div>
     """, unsafe_allow_html=True)
-    pages = ["All-sports leaderboard", "Sport sections", "Kalshi tennis", "Table tennis", "Paper journal", "BTC contract tracking", "Kalshi all crypto", "BTC trading"]
-    labels = dict(zip(pages, ["🏠 Scoreboard", "🏟️ Best by sport", "🎾 Kalshi tennis", "🏓 Table tennis", "📒 Practice picks", "₿ BTC tracking", "🪙 Crypto markets", "📈 BTC research"]))
+    pages = ["All-sports leaderboard", "Sport sections", "Kalshi tennis", "Table tennis", "Paper journal", "Trading Intelligence"]
+    labels = dict(zip(pages, ["🏠 Scoreboard", "🏟️ Best by sport", "🎾 Kalshi tennis", "🏓 Table tennis", "📒 Practice picks", "📈 Trading Intelligence"]))
     pages[:0] = ["Sports front page", "Paper picks", "Today’s calls", "NBA Prop Test Bench", "Replay & Results"]
     labels["Sports front page"] = "🏠 Front page"
     labels["Paper picks"] = "Paper picks"
@@ -1894,6 +1894,8 @@ def main():
     pages.append("Published Picks")
     labels["Published Picks"] = "📋 Published Picks"
     current_page = st.session_state.get("selected_research_page", pages[0])
+    if current_page not in pages:
+        current_page = "Trading Intelligence"
     st.session_state["research_area"] = current_page
     st.session_state["main_research_area"] = current_page
 
@@ -1935,162 +1937,10 @@ def main():
     if section == "Table tennis":
         show_table_tennis()
         return
-    if section == "BTC contract tracking":
-        show_btc_tracking()
+    if section == "Trading Intelligence":
+        from trading_engine import show
+        show()
         return
-    if section == "Kalshi all crypto":
-        show_crypto_scanner()
-        return
-    _kc_render()
-    with st.sidebar:
-        interval = st.selectbox("Signal timeframe", ["15m", "1h"])
-        max_daily = st.number_input("Max research signals/day", 1, 20, 4)
-        refresh = st.button("Refresh BTC data")
-        st.caption("The signal limit is counted by New York calendar day.")
-    if refresh:
-        fetch.clear()
-    try:
-        with st.spinner("Loading BTC candles..."):
-            raw = fetch(interval)
-        if raw is None or raw.empty:
-            st.error("No data returned. Try Refresh BTC data.")
-            return
-        closed = closed_candles(raw, interval)
-        data = indicators(closed)
-        if len(data) < 70:
-            st.error("Not enough completed candles to evaluate the strategy.")
-            return
-    except Exception as exc:
-        st.error(f"BTC data unavailable: {type(exc).__name__}. Try refreshing later.")
-        return
-    duration = pd.Timedelta(minutes=15) if interval == "15m" else pd.Timedelta(hours=1)
-    end = data.index[-1] + duration
-    stale = pd.Timestamp.now(tz="UTC") - end > duration + pd.Timedelta(minutes=5)
-    last = data.iloc[-1]
-    current = "WAIT - STALE DATA" if stale else signal(last)
-    cols = st.columns(4)
-    cols[0].metric("Last completed BTC close", f"${last.Close:,.2f}")
-    cols[1].metric("Indicator direction (before model gate)", current)
-    cols[2].metric("RSI (14)", f"{last.RSI:.1f}")
-    cols[3].metric("ATR (14)", f"${last.ATR:,.2f}")
-    st.caption(f"Candle ended {end.tz_convert('America/New_York'):%Y-%m-%d %I:%M %p %Z}. "
-               "Source: Yahoo Finance; refresh manually. Finalized data may still be revised.")
-    if stale:
-        st.warning("Data is stale. Current signal is disabled until fresh candles arrive.")
-    live_panel = st.container()
-    st.subheader("BTC price · New York time")
-    visible = st.select_slider("Candles shown", options=[24, 48, 96, 240], value=48)
-    averages = st.multiselect("Moving averages", ["EMA9", "EMA21", "EMA50"], default=["EMA21"])
-    chart = data[["Close"] + averages].tail(visible).copy()
-    chart.index = chart.index.tz_convert("America/New_York").tz_localize(None)
-    import altair as alt
-    plot = chart.rename_axis("New York time").reset_index().melt("New York time", var_name="Line", value_name="Price")
-    st.altair_chart(alt.Chart(plot).mark_line(strokeWidth=2.5).encode(
-        x=alt.X("New York time:T", title="New York time", axis=alt.Axis(format="%b %d %H:%M", labelAngle=-30, tickCount=5)),
-        y=alt.Y("Price:Q", title="BTC price (USD)", axis=alt.Axis(format="$,.0f"), scale=alt.Scale(zero=False)),
-        color=alt.Color("Line:N", scale=alt.Scale(domain=["Close", "EMA9", "EMA21", "EMA50"], range=["#2563eb", "#ea580c", "#9333ea", "#059669"]), legend=alt.Legend(orient="bottom")),
-        tooltip=[alt.Tooltip("New York time:T", format="%b %d %H:%M"), "Line:N", alt.Tooltip("Price:Q", format="$,.2f")]
-    ).properties(height=360), use_container_width=True)
-    st.caption("Price uses a zoomed vertical scale. Close is the completed candle price; moving averages smooth the trend.")
-    with st.expander("RSI · momentum guide"):
-        rsi = data[["RSI"]].tail(visible).copy()
-        rsi.index = rsi.index.tz_convert("America/New_York").tz_localize(None)
-        rc = alt.Chart(rsi.rename_axis("New York time").reset_index()).mark_line(color="#2563eb").encode(
-            x="New York time:T", y=alt.Y("RSI:Q", scale=alt.Scale(domain=[0, 100])), tooltip=["New York time:T", alt.Tooltip("RSI:Q", format=".1f")])
-        rules = alt.Chart(pd.DataFrame({"Level": [30, 70]})).mark_rule(color="#ea580c", strokeDash=[5, 5]).encode(y="Level:Q")
-        st.altair_chart((rc + rules).properties(height=180), use_container_width=True)
-        st.caption("Dashed lines mark 30 and 70. RSI alone does not predict a reversal.")
-
-    st.subheader("Historical direction test")
-    st.info("Tests next candle close versus its open, with no invented contract prices or P/L. "
-            "This is a BTC direction proxy; it does not reproduce Kalshi settlement rules.")
-    trades = direction_test(data, interval, int(max_daily))
-    if trades.empty:
-        st.write("No qualifying signals.")
-    else:
-        sample = st.radio("Evaluation sample", ["Holdout", "Earlier", "All"], horizontal=True)
-        selected = trades if sample == "All" else trades[trades['sample'] == sample]
-        decisive = selected[selected.outcome != "TIE"]
-        n = len(decisive)
-        if n:
-            wins = int(decisive.correct.sum())
-            lo, hi = wilson(wins, n)
-            cols = st.columns(3)
-            cols[0].metric("Non-tie signals", n)
-            cols[1].metric("Direction accuracy", f"{100 * wins / n:.1f}%")
-            cols[2].metric("95% Wilson interval", f"{100 * lo:.1f} to {100 * hi:.1f}%")
-            st.caption(f"Ties excluded: {len(selected) - n}. Always-UP baseline on these same "
-                       f"candles: {100 * (decisive.outcome == 'UP').mean():.1f}%. "
-                       "Intervals assume independent observations; clustered signals can make them too narrow.")
-        else:
-            st.write("No non-tie signals in this sample.")
-        st.caption("Latest 30% is a chronological holdout, not a new untouched dataset if you already viewed "
-                   "or tuned against it. Rules are fixed; no optimization or probability calibration is performed.")
-        st.dataframe(selected.tail(100), use_container_width=True)
-        st.download_button("Download direction research CSV", trades.to_csv(index=False),
-                           f"btc_direction_{interval}.csv", "text/csv")
-
-    report = show_model(data, interval, int(max_daily), stale)
-    snapshot = live_snapshot(report, end, interval, int(max_daily),
-                             st.session_state.setdefault("btc_forward_journal", []))
-    with live_panel:
-        st.subheader("Live BTC signal — manual simulation")
-        cols = st.columns(3)
-        cols[0].metric("Bot suggestion", snapshot["action"])
-        p = snapshot["p_up"]
-        cols[1].metric("Next-candle UP estimate", f"{100 * p:.1f}%" if p is not None else "Unavailable")
-        cols[2].metric("Next-candle DOWN estimate", f"{100 * (1-p):.1f}%" if p is not None else "Unavailable")
-        st.info(snapshot["reason"])
-        finish = pd.Timestamp(snapshot["window_end"]).tz_convert("America/New_York")
-        st.caption(f"Forecast candle ends {finish:%Y-%m-%d %I:%M %p %Z}. Estimates use completed Yahoo candles, "
-                   "not a real-time tick feed. Refresh manually about 60–120 seconds after a candle closes. "
-                   "SKIP means no qualifying bot entry. Model scores are experimental, not guaranteed win rates.")
-    show_kalshi_quotes()
-    show_forward_journal(snapshot, int(max_daily))
-    st.subheader("Manual Kalshi contract paper calculator")
-    st.caption("Enter the price of the exact side you would buy. Fees are TOTAL dollars for the order, "
-               "copied from the platform. This does not fetch markets, submit orders, or determine settlement.")
-    balance = st.number_input("Virtual contract budget ($)", min_value=0.0, value=100.0)
-    ticker = st.text_input("Contract ticker / expiration (for your journal)")
-    side = st.selectbox("Purchased side", ["UP / YES", "DOWN / NO"])
-    price = st.number_input("Purchase price (cents per contract)", 1, 99, 50)
-    qty = st.number_input("Number of contracts", 1, 10000, 1)
-    entry_fee = st.number_input("Total entry fee ($)", min_value=0.0, value=0.0, step=0.01)
-    outcome = st.selectbox("Hypothetical or observed result", ["WIN", "LOSS", "SELL"])
-    exit_price, exit_fee = 0, 0.0
-    if outcome == "SELL":
-        exit_price = st.number_input("Sale price (cents per contract)", 0, 100, 50)
-        exit_fee = st.number_input("Total sale fee ($)", min_value=0.0, value=0.0, step=0.01)
-    cost, pnl = paper_pnl(price, qty, entry_fee, outcome, exit_price, exit_fee)
-    cost_col, loss_col, pnl_col = st.columns(3)
-    cost_col.metric("Entry cost with fee", f"${cost:.2f}")
-    loss_col.metric("Maximum settlement loss", f"${cost:.2f}")
-    pnl_col.metric(f"{outcome} paper result", f"${pnl:+.2f}")
-    st.caption(f"Settlement break-even probability under these entered fees: {100 * cost / qty:.2f}%. "
-               "Indicator accuracy above is not a calibrated probability for this contract.")
-    if cost > balance:
-        st.warning("Entry cost exceeds the virtual budget. Reduce quantity before logging.")
-    st.caption("WIN/LOSS must follow the exact contract rules, reference price and expiration. "
-               "Voids or refunds require a separate adjustment. This journal is manual and session-only; "
-               "each row is an independent scenario, not a portfolio ledger.")
-    if "journal" not in st.session_state:
-        st.session_state.journal = []
-    if st.button("Log paper scenario", disabled=cost > balance or not ticker.strip()):
-        st.session_state.journal.append(dict(time=datetime.now(timezone.utc).isoformat(),
-            contract=ticker, side=side, price_cents=price, quantity=qty,
-            entry_fee=entry_fee, outcome=outcome, exit_cents=exit_price,
-            exit_fee=exit_fee, entry_cost=cost, net_pnl=pnl))
-    if st.session_state.journal:
-        journal = pd.DataFrame(st.session_state.journal)
-        st.dataframe(journal, use_container_width=True)
-        st.download_button("Save paper scenarios CSV", journal.to_csv(index=False),
-                           "kalshi_paper_scenarios.csv", "text/csv")
-    with st.expander("Indicators and testing limitations"):
-        st.write("EMA 9/21/50 measure trend alignment; RSI filters momentum; volume must exceed its "
-                 "20-candle average. ATR measures movement size, not direction. WAIT means rules do not align. "
-                 "No historical contract quotes, bid/ask spreads, automatic paper execution, calibrated "
-                 "contract probabilities or profitability claims are included. Forward testing on exact "
-                 "contract quotes and settlements is still required.")
 
 
 
