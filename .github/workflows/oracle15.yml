@@ -1,0 +1,33 @@
+name: Oracle 15 paper research
+on:
+  schedule:
+    - cron: '7 * * * *'
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: oracle15-collector
+  cancel-in-progress: false
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 59
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'streamlit>=1.35,<2' 'numpy>=1.26,<3' 'pandas>=2.1,<3' 'requests>=2.31,<3'
+      - name: Collect paper observations
+        run: python oracle15_worker.py
+      - name: Save research journal
+        run: |
+          git config user.name 'oracle15-research[bot]'
+          git config user.email 'oracle15-research@users.noreply.github.com'
+          git add oracle15.sqlite3 oracle15_cloud_journal.csv
+          if git diff --cached --quiet; then exit 0; fi
+          git commit -m 'Update Oracle 15 paper journal'
+          git pull --rebase origin main
+          git push origin HEAD:main
