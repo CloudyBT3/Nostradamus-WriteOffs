@@ -1,76 +1,83 @@
 import streamlit as st
-import requests
-import pandas as pd
-import plotly.graph_objects as go
+import requests, pandas as pd, numpy as np, plotly.graph_objects as go
+import sqlite3, time, math
 from datetime import datetime, timezone
-
-st.set_page_config(page_title='Oracle V3', page_icon='◈', layout='wide')
-st.markdown('''<style>.stApp{background:#0b1018;color:#e2e8f0}.block-container{padding-top:1.5rem;max-width:1000px}[data-testid="stMetric"]{background:#141e2b;padding:8px;border-radius:12px}</style>''',unsafe_allow_html=True)
+st.set_page_config(page_title='Oracle V2',page_icon='◈',layout='wide')
 BASE='https://api.elections.kalshi.com/trade-api/v2'
 COINS={'BTC':'KXBTC15M','ETH':'KXETH15M','SOL':'KXSOL15M','XRP':'KXXRP15M','DOGE':'KXDOGE15M','BNB':'KXBNB15M','HYPE':'KXHYPE15M'}
-@st.cache_data(ttl=10)
-def get(path,params=None):
-    r=requests.get(BASE+path,params=params,timeout=6);r.raise_for_status();return r.json()
-@st.cache_data(ttl=30)
-def candles(coin):
-    r=requests.get(f'https://api.exchange.coinbase.com/products/{coin}-USD/candles',params={'granularity':60},timeout=6);r.raise_for_status()
-    d=pd.DataFrame(r.json(),columns=['time','low','high','open','close','volume']);d['time']=pd.to_datetime(d.time,unit='s',utc=True);return d.sort_values('time')
-@st.cache_data(ttl=10)
-def spot(coin):
-    r=requests.get(f'https://api.exchange.coinbase.com/products/{coin}-USD/ticker',timeout=6);r.raise_for_status();j=r.json();return float(j['price']),pd.Timestamp(j['time'])
+DB='oracle_v2_research.sqlite3'
+@st.cache_data(ttl=5)
+def fetch(url,params=None):
+    r=requests.get(url,params=params,timeout=8);r.raise_for_status();return r.json(),time.time()
 def quote(m,k):
     try:
-        v=m.get(k+'_dollars');return float(v) if v is not None else float(m[k])/100
-    except (ValueError,TypeError,KeyError):return None
-def cents(v):return '—' if v is None else f'{v*100:.0f}¢'
-def remember(key,fn):
-    try:
-        value=fn();st.session_state[key]=value;return value,True
-    except Exception:return st.session_state.get(key),False
-st.title('◈ ORACLE V3')
-coin=st.selectbox('Crypto · 15M',list(COINS))
-span=st.radio('Range',['Contract','15M','1H','4H'],horizontal=True)
-ema=st.checkbox('EMA 9 / 21')
-@st.fragment(run_every=10)
+        v=float(m[k+'_dollars']) if m.get(k+'_dollars') is not None else float(m[k])/100
+        return v if math.isfinite(v) and 0<=v<=1 else None
+    except (KeyError,ValueError,TypeError):return None
+def decide(gap,noise,left,up,down,spread,fresh):
+    if not fresh or noise<=0 or not 60<=left<=600 or None in (up,down,spread) or not 0<=spread<=.04:return 'WAIT'
+    # Uncalibrated research hypothesis, not a probability estimate.
+    threshold=2*noise*math.sqrt(max(left/60,1))
+    if gap>threshold and .20<=up<=.75:return 'UP'
+    if gap<-threshold and .20<=down<=.75:return 'DOWN'
+    return 'WAIT'
+def journal(m,side,entry,bid,left):
+    with sqlite3.connect(DB,timeout=10) as c:
+        c.execute('CREATE TABLE IF NOT EXISTS trials(ticker TEXT PRIMARY KEY, side TEXT, entry REAL, opened REAL, closes REAL, exit REAL, reason TEXT, result TEXT)')
+        if side!='WAIT':c.execute('INSERT OR IGNORE INTO trials VALUES(?,?,?,?,?,NULL,NULL,NULL)',(m['ticker'],side,entry,time.time(),pd.Timestamp(m['close_time']).timestamp()))
+        row=c.execute('SELECT side,entry,exit FROM trials WHERE ticker=?',(m['ticker'],)).fetchone()
+        if row and row[2] is None:
+            b=quote(m,'yes_bid' if row[0]=='UP' else 'no_bid')
+            if b is not None and (b>=.85 or b<=row[1]-.15):c.execute('UPDATE trials SET exit=?,reason=? WHERE ticker=? AND exit IS NULL',(b,'target' if b>=.85 else 'stop',m['ticker']))
+        return pd.read_sql_query('SELECT * FROM trials ORDER BY opened DESC',c)
+def settle(df):
+    for ticker in df.loc[(df.closes<time.time()) & df.result.isna(),'ticker'].head(5):
+        try:
+            m,_=fetch(BASE+'/markets/'+ticker); result=m['market'].get('result')
+            if result not in ('yes','no'):continue
+            with sqlite3.connect(DB,timeout=10) as c:
+                c.execute("UPDATE trials SET result=?, exit=COALESCE(exit,CASE WHEN (side='UP' AND ?='yes') OR (side='DOWN' AND ?='no') THEN 1.0 ELSE 0.0 END), reason=COALESCE(reason,'settlement') WHERE ticker=?",(result,result,result,ticker))
+        except (requests.RequestException,KeyError,ValueError):continue
+st.markdown('''<style>.block-container{padding-top:1.5rem;max-width:1100px}.quotes{display:grid;grid-template-columns:1fr 1fr;gap:10px}.q{background:#162130;color:#e2e8f0;padding:14px;border-radius:12px}.q b{font-size:30px;display:block}</style>''',unsafe_allow_html=True)
+st.title('◈ ORACLE V2')
+coin=st.selectbox('Crypto · 15M',list(COINS)); span=st.radio('Chart range',['FIXED','15M','1H','4H'],horizontal=True)
+ema=st.checkbox('Show EMA 9 / 21',True); paper=st.checkbox('Enable experimental paper logging',False)
+@st.fragment(run_every=5)
 def terminal():
-    now=pd.Timestamp(datetime.now(timezone.utc))
-    def active():
-        ms=get('/markets',{'series_ticker':COINS[coin],'status':'open','limit':100}).get('markets',[])
-        return min((m for m in ms if pd.Timestamp(m['open_time'])<=now<pd.Timestamp(m['close_time'])),key=lambda m:m['close_time'],default=None)
-    m,market_ok=remember('market_'+coin,active)
-    if m and not(pd.Timestamp(m['open_time'])<=now<pd.Timestamp(m['close_time'])):m=None
-    left=max(0,int((pd.Timestamp(m['close_time'])-now).total_seconds())) if m else None
-    st.subheader(f'{left//60:02d}:{left%60:02d} remaining' if left is not None else 'No active contract')
-    st.caption('Market feed responding' if market_ok else 'STALE market feed — cached quotes only')
-    m=m or {};a,b=st.columns(2);a.metric('UP ask',cents(quote(m,'yes_ask')));b.metric('DOWN ask',cents(quote(m,'no_ask')))
-    try:target=float(m['floor_strike'])
-    except (KeyError,ValueError,TypeError):target=None
-    d,history_ok=remember('history_'+coin,lambda:candles(coin))
-    p,spot_ok=remember('spot_'+coin,lambda:spot(coin))
-    fresh=bool(p and spot_ok and 0<=(now-p[1]).total_seconds()<=45)
-    if p:st.metric('Exchange proxy price',f'${p[0]:,.4f}',f'{p[0]-target:+,.4f} vs target' if target is not None else None)
-    if not fresh:st.warning('Spot feed stale or unavailable — do not act on cached prices.')
-    if not history_ok:st.warning('Historical feed unavailable — showing last saved candles if present.')
-    if d is not None and not d.empty:
-        d=d.copy();d['ema9']=d.close.ewm(span=9,adjust=False).mean();d['ema21']=d.close.ewm(span=21,adjust=False).mean()
-        v=d[d.time>=pd.Timestamp(m['open_time'])] if span=='Contract' and m else d.tail({'Contract':15,'15M':15,'1H':60,'4H':240}[span])
-        fig=go.Figure();fig.add_scatter(x=v.time,y=v.close,name='Exchange proxy',line=dict(color='#60a5fa'))
-        if p and fresh:fig.add_scatter(x=[p[1]],y=[p[0]],mode='markers',name='Latest trade',marker=dict(color='#34d399',size=9))
+    try:
+        data,market_at=fetch(BASE+'/markets',{'series_ticker':COINS[coin],'status':'open','limit':100});now=pd.Timestamp.now(tz='UTC')
+        active=[m for m in data['markets'] if m['ticker'].startswith(COINS[coin]+'-') and pd.Timestamp(m['open_time'])<=now<pd.Timestamp(m['close_time'])]
+        if len(active)!=1:raise ValueError('Expected exactly one active matching contract')
+        m=active[0];target=float(m['floor_strike']);left=int((pd.Timestamp(m['close_time'])-now).total_seconds())
+        if not math.isfinite(target) or target<=0:raise ValueError('Invalid target')
+        up,down,bid,nbid=[quote(m,k) for k in ('yes_ask','no_ask','yes_bid','no_bid')]
+        fmt=lambda x:'—' if x is None else f'{x*100:.0f}¢'
+        st.subheader(f'{left//60:02d}:{left%60:02d} remaining');st.caption(m['ticker']+' · '+m.get('title',''))
+        st.markdown(f'<div class="quotes"><div class="q">UP ask<b>{fmt(up)}</b>Bid {fmt(bid)}</div><div class="q">DOWN ask<b>{fmt(down)}</b>Bid {fmt(nbid)}</div></div>',unsafe_allow_html=True)
+        root=f'https://api.exchange.coinbase.com/products/{coin}-USD'
+        tick,_=fetch(root+'/ticker'); raw,_=fetch(root+'/candles',{'granularity':60})
+        px=float(tick['price']); age=(pd.Timestamp.now(tz='UTC')-pd.Timestamp(tick['time'])).total_seconds(); mage=time.time()-market_at
+        d=pd.DataFrame(raw,columns=['time','low','high','open','close','volume']).sort_values('time');d['time']=pd.to_datetime(d.time,unit='s',utc=True);d=d.drop_duplicates('time');d['ema9']=d.close.ewm(span=9).mean();d['ema21']=d.close.ewm(span=21).mean()
+        candle_age=(pd.Timestamp.now(tz='UTC')-d.time.iloc[-1]).total_seconds();gap=px-target
+        fresh=math.isfinite(px) and px>0 and -2<=age<=20 and 0<=mage<=15 and 0<=candle_age<=120 and len(d)>=30 and abs(gap)/target<.10 and None not in (up,down,bid,nbid) and bid<=up and nbid<=down and left>0
+        st.metric(f'{coin}/USD · Coinbase proxy',f'${px:,.4f}',f'{gap:+,.4f} vs target');st.caption(f'Target ${target:,.4f} · Exchange trade age {age:.0f}s · Kalshi response age {mage:.0f}s (not quote age)')
+        st.caption('Coinbase is not the official settlement index. Contract rules and proxy basis are not independently verified.')
+        if not fresh:st.error('Data integrity gate failed — WAIT')
+        view=d[d.time>=pd.Timestamp(m['open_time'])] if span=='FIXED' else d.tail({'15M':15,'1H':60,'4H':240}[span]);fig=go.Figure();fig.add_scatter(x=view.time,y=view.close,name='Coinbase candle close',line=dict(color='#60a5fa'));fig.add_scatter(x=[pd.Timestamp(tick['time'])],y=[px],name='Latest exchange trade',mode='markers',marker=dict(color='#34d399',size=10));fig.add_hline(y=target,line_dash='dash',line_color='#fbbf24',annotation_text='Target')
         if ema:
-            for k in ['ema9','ema21']:fig.add_scatter(x=v.time,y=v[k],name=k)
-        if target is not None:fig.add_hline(y=target,line_dash='dash',line_color='#fbbf24',annotation_text='Target')
-        if span=='Contract' and m:fig.update_xaxes(range=[m['open_time'],m['close_time']])
-        fig.update_layout(template='plotly_dark',height=320,margin=dict(l=5,r=5,t=10,b=10),paper_bgcolor='#0b1018',plot_bgcolor='#0b1018',legend=dict(orientation='h'))
-        st.plotly_chart(fig,use_container_width=True,config={'displaylogo':False})
-    st.subheader('Oracle decision: WAIT')
-    st.caption('Paper research only. Coinbase is not the official settlement index. No calibrated edge established.')
-    with st.expander('Research and diagnostics'):
-        st.write({'ticker':m.get('ticker'),'market_feed_ok':market_ok,'history_feed_ok':history_ok,'spot_fresh':fresh,'target':target,'seconds_remaining':left,'up_bid':quote(m,'yes_bid'),'down_bid':quote(m,'no_bid')})
-        st.write('7:28 checkpoint: 448 seconds remaining. Existing background research files are unchanged.')
-    with st.expander('Order book and trades'):
-        if m and market_ok:
-            try:st.json(get('/markets/'+m['ticker']+'/orderbook',{'depth':10}),expanded=False)
-            except Exception:st.warning('Order book unavailable')
-            try:st.dataframe(get('/markets/trades',{'ticker':m['ticker'],'limit':20}).get('trades',[]))
-            except Exception:st.warning('Trades unavailable')
+            for k in ('ema9','ema21'):fig.add_scatter(x=view.time,y=view[k],name=k.upper())
+        fig.update_layout(template='plotly_dark',height=350,margin=dict(l=5,r=5,t=10,b=5),legend=dict(orientation='h',y=-.2),yaxis=dict(tickformat=',.4f'));st.plotly_chart(fig,use_container_width=True,config={'displayModeBar':False})
+        noise=float(d.close.diff().tail(30).std());spread=max(up-bid,down-nbid) if None not in (up,down,bid,nbid) else None
+        side=decide(gap,noise,left,up,down,spread,fresh);st.subheader('Experimental signal: '+side);st.caption('Unvalidated distance/volatility rule. Live-money decision: WAIT. No calibrated probability or fee-adjusted edge.')
+        if paper and fresh:
+            df=journal(m,side,up if side=='UP' else down,bid,left);settle(df)
+        with st.expander('Research journal'):
+            with sqlite3.connect(DB) as c:
+                try:df=pd.read_sql_query('SELECT * FROM trials ORDER BY opened DESC',c)
+                except pd.errors.DatabaseError:df=pd.DataFrame()
+            if len(df):
+                done=df[df.result.notna()];wins=((done.side=='UP')==(done.result=='yes')).sum();st.write(f'Settled directional calls: {wins}/{len(done)}');df['gross_pnl_per_contract']=df.exit-df.entry;st.dataframe(df);st.download_button('Export CSV',df.to_csv(index=False),'oracle_v2_journal.csv','text/csv')
+            else:st.info('No recorded trials yet.')
+            st.caption('Local SQLite only; export regularly. Simulated quote fills, no fees or slippage. Runs while session is active; not a background worker.')
+    except Exception as e:st.error(f'WAIT — feed or processing failure: {e}')
 terminal()
