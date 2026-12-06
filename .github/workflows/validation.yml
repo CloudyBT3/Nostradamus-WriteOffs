@@ -1,0 +1,30 @@
+name: Oracle validation research
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '23 * * * *'
+permissions:
+  contents: write
+concurrency:
+  group: oracle-validation
+  cancel-in-progress: false
+jobs:
+  research:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install 'pandas>=2.1,<3' 'requests>=2.31,<3'
+      - run: python validation_worker.py
+      - name: Save journal
+        run: |
+          git config user.name 'oracle-validation[bot]'
+          git config user.email 'oracle-validation@users.noreply.github.com'
+          git add validation_journal.csv
+          git diff --cached --quiet && exit 0
+          git commit -m 'Update validation journal'
+          git pull --rebase
+          git push
