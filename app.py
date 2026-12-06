@@ -1,83 +1,67 @@
 import streamlit as st
-import requests, pandas as pd, numpy as np, plotly.graph_objects as go
-import sqlite3, time, math
-from datetime import datetime, timezone
-st.set_page_config(page_title='Oracle V2',page_icon='◈',layout='wide')
+import requests
+import pandas as pd
+import plotly.graph_objects as go
+from integrity import kraken, inspect, number
+st.set_page_config(page_title='Oracle V3.1',layout='wide')
 BASE='https://api.elections.kalshi.com/trade-api/v2'
 COINS={'BTC':'KXBTC15M','ETH':'KXETH15M','SOL':'KXSOL15M','XRP':'KXXRP15M','DOGE':'KXDOGE15M','BNB':'KXBNB15M','HYPE':'KXHYPE15M'}
-DB='oracle_v2_research.sqlite3'
-@st.cache_data(ttl=5)
-def fetch(url,params=None):
-    r=requests.get(url,params=params,timeout=8);r.raise_for_status();return r.json(),time.time()
+def get(url,params=None):
+    r=requests.get(url,params=params,timeout=6);r.raise_for_status();return r.json()
+@st.cache_data(ttl=8)
+def market(coin):
+    return get(BASE+'/markets',{'series_ticker':COINS[coin],'status':'open','limit':100}),pd.Timestamp.now(tz='UTC')
+@st.cache_data(ttl=8)
+def spot(coin):
+    j=get(f'https://api.exchange.coinbase.com/products/{coin}-USD/ticker');return float(j['price']),pd.Timestamp(j['time'])
+@st.cache_data(ttl=15)
+def reference(coin): return kraken(coin)
+@st.cache_data(ttl=30)
+def candles(coin):
+    d=pd.DataFrame(get(f'https://api.exchange.coinbase.com/products/{coin}-USD/candles',{'granularity':60}),columns=['time','low','high','open','close','volume']);d['time']=pd.to_datetime(d.time,unit='s',utc=True);return d.sort_values('time')
 def quote(m,k):
-    try:
-        v=float(m[k+'_dollars']) if m.get(k+'_dollars') is not None else float(m[k])/100
-        return v if math.isfinite(v) and 0<=v<=1 else None
-    except (KeyError,ValueError,TypeError):return None
-def decide(gap,noise,left,up,down,spread,fresh):
-    if not fresh or noise<=0 or not 60<=left<=600 or None in (up,down,spread) or not 0<=spread<=.04:return 'WAIT'
-    # Uncalibrated research hypothesis, not a probability estimate.
-    threshold=2*noise*math.sqrt(max(left/60,1))
-    if gap>threshold and .20<=up<=.75:return 'UP'
-    if gap<-threshold and .20<=down<=.75:return 'DOWN'
-    return 'WAIT'
-def journal(m,side,entry,bid,left):
-    with sqlite3.connect(DB,timeout=10) as c:
-        c.execute('CREATE TABLE IF NOT EXISTS trials(ticker TEXT PRIMARY KEY, side TEXT, entry REAL, opened REAL, closes REAL, exit REAL, reason TEXT, result TEXT)')
-        if side!='WAIT':c.execute('INSERT OR IGNORE INTO trials VALUES(?,?,?,?,?,NULL,NULL,NULL)',(m['ticker'],side,entry,time.time(),pd.Timestamp(m['close_time']).timestamp()))
-        row=c.execute('SELECT side,entry,exit FROM trials WHERE ticker=?',(m['ticker'],)).fetchone()
-        if row and row[2] is None:
-            b=quote(m,'yes_bid' if row[0]=='UP' else 'no_bid')
-            if b is not None and (b>=.85 or b<=row[1]-.15):c.execute('UPDATE trials SET exit=?,reason=? WHERE ticker=? AND exit IS NULL',(b,'target' if b>=.85 else 'stop',m['ticker']))
-        return pd.read_sql_query('SELECT * FROM trials ORDER BY opened DESC',c)
-def settle(df):
-    for ticker in df.loc[(df.closes<time.time()) & df.result.isna(),'ticker'].head(5):
-        try:
-            m,_=fetch(BASE+'/markets/'+ticker); result=m['market'].get('result')
-            if result not in ('yes','no'):continue
-            with sqlite3.connect(DB,timeout=10) as c:
-                c.execute("UPDATE trials SET result=?, exit=COALESCE(exit,CASE WHEN (side='UP' AND ?='yes') OR (side='DOWN' AND ?='no') THEN 1.0 ELSE 0.0 END), reason=COALESCE(reason,'settlement') WHERE ticker=?",(result,result,result,ticker))
-        except (requests.RequestException,KeyError,ValueError):continue
-st.markdown('''<style>.block-container{padding-top:1.5rem;max-width:1100px}.quotes{display:grid;grid-template-columns:1fr 1fr;gap:10px}.q{background:#162130;color:#e2e8f0;padding:14px;border-radius:12px}.q b{font-size:30px;display:block}</style>''',unsafe_allow_html=True)
-st.title('◈ ORACLE V2')
-coin=st.selectbox('Crypto · 15M',list(COINS)); span=st.radio('Chart range',['FIXED','15M','1H','4H'],horizontal=True)
-ema=st.checkbox('Show EMA 9 / 21',True); paper=st.checkbox('Enable experimental paper logging',False)
-@st.fragment(run_every=5)
+    v=number(m.get(k+'_dollars')); old=number(m.get(k));return v if v is not None else old/100 if old is not None else None
+def cents(x):return '—' if x is None else f'{x*100:.1f}¢'
+st.title('◈ ORACLE V3.1')
+coin=st.selectbox('Crypto · 15M',list(COINS)); span=st.radio('Chart range',['Contract','15M','1H','4H'],horizontal=True); ema=st.checkbox('Show EMA 9 / 21')
+@st.fragment(run_every=10)
 def terminal():
-    try:
-        data,market_at=fetch(BASE+'/markets',{'series_ticker':COINS[coin],'status':'open','limit':100});now=pd.Timestamp.now(tz='UTC')
-        active=[m for m in data['markets'] if m['ticker'].startswith(COINS[coin]+'-') and pd.Timestamp(m['open_time'])<=now<pd.Timestamp(m['close_time'])]
-        if len(active)!=1:raise ValueError('Expected exactly one active matching contract')
-        m=active[0];target=float(m['floor_strike']);left=int((pd.Timestamp(m['close_time'])-now).total_seconds())
-        if not math.isfinite(target) or target<=0:raise ValueError('Invalid target')
-        up,down,bid,nbid=[quote(m,k) for k in ('yes_ask','no_ask','yes_bid','no_bid')]
-        fmt=lambda x:'—' if x is None else f'{x*100:.0f}¢'
-        st.subheader(f'{left//60:02d}:{left%60:02d} remaining');st.caption(m['ticker']+' · '+m.get('title',''))
-        st.markdown(f'<div class="quotes"><div class="q">UP ask<b>{fmt(up)}</b>Bid {fmt(bid)}</div><div class="q">DOWN ask<b>{fmt(down)}</b>Bid {fmt(nbid)}</div></div>',unsafe_allow_html=True)
-        root=f'https://api.exchange.coinbase.com/products/{coin}-USD'
-        tick,_=fetch(root+'/ticker'); raw,_=fetch(root+'/candles',{'granularity':60})
-        px=float(tick['price']); age=(pd.Timestamp.now(tz='UTC')-pd.Timestamp(tick['time'])).total_seconds(); mage=time.time()-market_at
-        d=pd.DataFrame(raw,columns=['time','low','high','open','close','volume']).sort_values('time');d['time']=pd.to_datetime(d.time,unit='s',utc=True);d=d.drop_duplicates('time');d['ema9']=d.close.ewm(span=9).mean();d['ema21']=d.close.ewm(span=21).mean()
-        candle_age=(pd.Timestamp.now(tz='UTC')-d.time.iloc[-1]).total_seconds();gap=px-target
-        fresh=math.isfinite(px) and px>0 and -2<=age<=20 and 0<=mage<=15 and 0<=candle_age<=120 and len(d)>=30 and abs(gap)/target<.10 and None not in (up,down,bid,nbid) and bid<=up and nbid<=down and left>0
-        st.metric(f'{coin}/USD · Coinbase proxy',f'${px:,.4f}',f'{gap:+,.4f} vs target');st.caption(f'Target ${target:,.4f} · Exchange trade age {age:.0f}s · Kalshi response age {mage:.0f}s (not quote age)')
-        st.caption('Coinbase is not the official settlement index. Contract rules and proxy basis are not independently verified.')
-        if not fresh:st.error('Data integrity gate failed — WAIT')
-        view=d[d.time>=pd.Timestamp(m['open_time'])] if span=='FIXED' else d.tail({'15M':15,'1H':60,'4H':240}[span]);fig=go.Figure();fig.add_scatter(x=view.time,y=view.close,name='Coinbase candle close',line=dict(color='#60a5fa'));fig.add_scatter(x=[pd.Timestamp(tick['time'])],y=[px],name='Latest exchange trade',mode='markers',marker=dict(color='#34d399',size=10));fig.add_hline(y=target,line_dash='dash',line_color='#fbbf24',annotation_text='Target')
+    errors={}
+    def attempt(name,fn):
+        try:return fn()
+        except Exception as e:errors[name]=str(e);return None
+    data=attempt('Kalshi',lambda:market(coin));p=attempt('Coinbase',lambda:spot(coin));ref=attempt('Kraken',lambda:reference(coin));d=attempt('Candles',lambda:candles(coin))
+    now=pd.Timestamp.now(tz='UTC');m={}
+    if data:
+        def select():return min((x for x in data[0].get('markets',[]) if pd.Timestamp(x['open_time'])<=now<pd.Timestamp(x['close_time'])),key=lambda x:x['close_time'],default={})
+        m=attempt('Contract selection',select) or {}
+    left=max(0,int((pd.Timestamp(m['close_time'])-now).total_seconds())) if m else None
+    st.subheader(f'{left//60:02d}:{left%60:02d} remaining' if left is not None else 'No active contract')
+    st.caption(m.get('ticker','No ticker'))
+    a,b=st.columns(2);a.metric('UP ask',cents(quote(m,'yes_ask')));b.metric('DOWN ask',cents(quote(m,'no_ask')));a.caption('Bid '+cents(quote(m,'yes_bid')));b.caption('Bid '+cents(quote(m,'no_bid')))
+    target=number(m.get('floor_strike'));age=(now-p[1]).total_seconds() if p else None;fresh=age is not None and 0<=age<=45
+    fmt=lambda x:f'${x:,.2f}' if x is not None else '—'
+    a,b=st.columns(2);a.metric('Coinbase proxy',fmt(p[0] if p else None));b.metric('Kraken comparison',fmt(ref));st.caption(f'Target: {fmt(target)} · Coinbase trade age: {age:.1f}s' if age is not None else f'Target: {fmt(target)} · Trade age unknown')
+    if p and target is not None:st.caption(f'Distance from target: {p[0]-target:+,.2f}')
+    if p and ref:st.caption(f'Exchange difference: {abs(p[0]-ref)/ref:.3%}')
+    issues=inspect(m,p,ref,bool(data),fresh,d is not None,target,quote)
+    st.error('Oracle decision: WAIT')
+    with st.expander('Why WAIT?',expanded=True):
+        for issue in issues:st.write('• '+issue)
+        for name,error in errors.items():st.caption(f'{name}: {error}')
+    if d is not None and not d.empty:
+        d=d.copy();d['EMA 9']=d.close.ewm(span=9,adjust=False).mean();d['EMA 21']=d.close.ewm(span=21,adjust=False).mean();v=d[d.time>=pd.Timestamp(m['open_time'])] if span=='Contract' and m else d.tail({'Contract':15,'15M':15,'1H':60,'4H':240}[span]);fig=go.Figure();fig.add_scatter(x=v.time,y=v.close,name='Coinbase close',line=dict(color='#60a5fa'))
         if ema:
-            for k in ('ema9','ema21'):fig.add_scatter(x=view.time,y=view[k],name=k.upper())
-        fig.update_layout(template='plotly_dark',height=350,margin=dict(l=5,r=5,t=10,b=5),legend=dict(orientation='h',y=-.2),yaxis=dict(tickformat=',.4f'));st.plotly_chart(fig,use_container_width=True,config={'displayModeBar':False})
-        noise=float(d.close.diff().tail(30).std());spread=max(up-bid,down-nbid) if None not in (up,down,bid,nbid) else None
-        side=decide(gap,noise,left,up,down,spread,fresh);st.subheader('Experimental signal: '+side);st.caption('Unvalidated distance/volatility rule. Live-money decision: WAIT. No calibrated probability or fee-adjusted edge.')
-        if paper and fresh:
-            df=journal(m,side,up if side=='UP' else down,bid,left);settle(df)
-        with st.expander('Research journal'):
-            with sqlite3.connect(DB) as c:
-                try:df=pd.read_sql_query('SELECT * FROM trials ORDER BY opened DESC',c)
-                except pd.errors.DatabaseError:df=pd.DataFrame()
-            if len(df):
-                done=df[df.result.notna()];wins=((done.side=='UP')==(done.result=='yes')).sum();st.write(f'Settled directional calls: {wins}/{len(done)}');df['gross_pnl_per_contract']=df.exit-df.entry;st.dataframe(df);st.download_button('Export CSV',df.to_csv(index=False),'oracle_v2_journal.csv','text/csv')
-            else:st.info('No recorded trials yet.')
-            st.caption('Local SQLite only; export regularly. Simulated quote fills, no fees or slippage. Runs while session is active; not a background worker.')
-    except Exception as e:st.error(f'WAIT — feed or processing failure: {e}')
+            for k in ['EMA 9','EMA 21']:fig.add_scatter(x=v.time,y=v[k],name=k)
+        if p and fresh:fig.add_scatter(x=[p[1]],y=[p[0]],mode='markers',name='Latest trade')
+        if target is not None:fig.add_hline(y=target,line_dash='dash',line_color='#fbbf24',annotation_text='Target')
+        if span=='Contract' and m:fig.update_xaxes(range=[m['open_time'],m['close_time']])
+        fig.update_layout(template='plotly_dark',height=350,margin=dict(l=5,r=5,t=10,b=5),legend=dict(orientation='h',y=-.25),yaxis_tickformat=',.2f',xaxis_title='UTC');st.plotly_chart(fig,use_container_width=True,config={'displaylogo':False})
+    with st.expander('Research and diagnostics'):
+        st.write({'ticker':m.get('ticker'),'response_age_seconds':(now-data[1]).total_seconds() if data else None,'quote_age':'unknown','rules_primary':m.get('rules_primary'),'rules_secondary':m.get('rules_secondary'),'seconds_remaining':left,'paper_only':True});st.caption('7:28 checkpoint = 448 seconds remaining.')
+    with st.expander('Order book and trades'):
+        if m:
+            if st.checkbox('Load order book and trades',key='book'):
+                for path,params in [('/markets/'+m['ticker']+'/orderbook',{'depth':10}),('/markets/trades',{'ticker':m['ticker'],'limit':20})]:
+                    result=attempt(path,lambda:get(BASE+path,params));st.json(result,expanded=False) if result else st.warning('Unavailable')
 terminal()
